@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.pnpm-store/
+.env*
+!.env.example
+*.log
+playwright-report/
+.browser-cache/
+.weather-smoke.json
+.marine-smoke.json

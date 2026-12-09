@@ -1,0 +1,231 @@
+import {mkdir,readFile} from 'node:fs/promises';
+import {once} from 'node:events';
+import {chromium} from 'playwright-core';
+import {createServer} from 'vite';
+import assert from 'node:assert/strict';
+
+process.env.VITE_SUPABASE_URL='https://islandpulse-test.supabase.co';
+process.env.VITE_SUPABASE_PUBLISHABLE_KEY='sb_publishable_browser_fixture';
+const server=await createServer({server:{host:'127.0.0.1',port:5189,strictPort:true}});
+let browser;
+const rows=new Map();
+const account={id:'10000000-0000-4000-8000-000000000001',email:'studio@example.test',aud:'authenticated',role:'authenticated',user_metadata:{},app_metadata:{}};
+const jwt=[{alg:'HS256',typ:'JWT'},{sub:account.id,role:'authenticated',exp:Math.floor(Date.now()/1000)+3600}].map(val=>Buffer.from(JSON.stringify(val)).toString('base64url')).join('.')+'.fixture';
+const weather={current:{time:'2026-12-09T11:00',temperature_2m:28.7,apparent_temperature:34,relative_humidity_2m:76,weather_code:3,wind_speed_10m:14,wind_direction_10m:152,wind_gusts_10m:24,precipitation:0.2,pressure_msl:1005},hourly:{time:['2026-12-09T11:00','2026-12-09T12:00'],temperature_2m:[28.7,29],precipitation_probability:[39,43]},daily:{time:['2026-12-09','2026-12-10'],weather_code:[3,61],temperature_2m_max:[29,30],temperature_2m_min:[26,25],precipitation_sum:[2,7],precipitation_probability_max:[43,71]}};
+async function routes(context,fail=false){
+  await context.route('https://view.eumetsat.int/**',async route=>{
+    const request=new URL(route.request().url()).searchParams.get('request');
+    if(request==='GetCapabilities'){
+      const time=new Date().toISOString();
+      return route.fulfill({contentType:'application/xml',body:`<WMS_Capabilities xmlns="http://www.opengis.net/wms"><Layer><Name>msg_iodc:ir108</Name><Dimension name="time" default="${time}">2020-01-01T00:00:00Z/${time}/PT15M</Dimension></Layer></WMS_Capabilities>`});
+    }
+    return route.fulfill({contentType:'image/png',body:await readFile('public/icon-512.png')});
+  });
+  await context.route('https://kaani.live/**',route=>route.fulfill({contentType:'text/html',body:'<title>Kaani fixture</title><p>Kaani coverage fixture</p>'}));
+  await context.route('https://**open-meteo.com/**',route=>{
+    const url=route.request().url();
+    return fail?route.fulfill({status:503,body:'Fixture failure'}):route.fulfill({json:url.includes('marine-api')?{current:{wave_height:1.2,wave_direction:220,wave_period:5,sea_surface_temperature:27,ocean_current_velocity:1}}:weather});
+  });
+  await context.route('https://islandpulse-test.supabase.co/**',async route=>{
+    const req=route.request();
+    const path=new URL(req.url()).pathname;
+    const headers={'access-control-allow-origin':'*','access-control-allow-headers':'*','access-control-allow-methods':'GET, POST, OPTIONS'};
+    const json=(value,status=200)=>route.fulfill({status,headers,json:value});
+    if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
+    if(path.endsWith('/auth/v1/token'))return json({access_token:jwt,refresh_token:'fixture',token_type:'bearer',expires_in:3600,user:account});
+    if(path.endsWith('/auth/v1/user'))return json(account);
+    if(path.endsWith('/auth/v1/logout'))return route.fulfill({status:204,headers});
+    if(path.endsWith('/published_content'))return json([...rows.values()].filter(row=>row.published).map(row=>({kind:row.kind,slug:row.slug,payload:row.published,published_at:row.published_at})));
+    const privileged=req.headers().authorization==='Bearer '+jwt;
+    if(!privileged)return json({message:'Fixture authorization required'},403);
+    if(path.endsWith('/current_studio_role'))return json('super_admin');
+    if(path.endsWith('/content'))return json([...rows.values()]);
+    if(path.endsWith('/audit_logs')||path.endsWith('/content_versions'))return json([]);
+    if(path.endsWith('/write_content')){
+      const input=req.postDataJSON();
+      const key=input.p_kind+':'+input.p_slug;
+      const prior=rows.get(key)||{kind:input.p_kind,slug:input.p_slug,draft:null,published:null,published_at:null,revision:0};
+      if(prior.revision!==input.p_revision)return json({message:'Fixture revision changed'},409);
+      const current={...prior,revision:prior.revision+1};
+      if(input.p_action==='save')current.draft=input.p_payload;
+      if(input.p_action==='publish'){current.published=current.draft;current.published_at=new Date().toISOString();}
+      if(input.p_action==='unpublish'){current.published=null;current.published_at=null;}
+      rows.set(key,current);
+      return json(current);
+    }
+    return json([]);
+  });
+  await context.route('https://survey123.arcgis.com/**',route=>route.fulfill({contentType:'text/html',body:'<title>Survey fixture</title><p>Survey fixture</p>'}));
+  await context.route('https://services.arcgis.com/**',route=>{
+    const now=Date.now();
+    const cyclone=route.request().url().includes('/cyclones/');
+    const attributes=cyclone?{event_id:'fixture',title:'Fixture cyclone',classification:'Fixture advisory',advisory_at:now-60000,source_url:'https://v2.meteorology.gov.mv/alerts',movement:'North',track_type:'observed',latitude:4.7,longitude:73.8,valid_at:now-60000,wind_kmh:41,active:1}:{title:'Fixture official notice',body:'Browser test fixture.',authority:'Fixture authority',source_url:'https://v2.meteorology.gov.mv/alerts',severity:'Fixture classification',area:'Maldives',issued_at:now-60000,expires_at:now+3600000};
+    return route.fulfill({json:{features:[{attributes}]}});
+  });
+  await context.route('https://tile.openstreetmap.org/**',route=>route.abort());
+}
+const base='http://127.0.0.1:5189';
+try {
+  await server.listen();
+  browser=await chromium.launch();
+  const context=await browser.newContext({viewport:{width:1440,height:960},permissions:['clipboard-read','clipboard-write'],serviceWorkers:'block',acceptDownloads:true});
+  await routes(context);
+  const publicPage=await context.newPage();
+  const errors=[];
+  publicPage.on('pageerror',error=>errors.push(error.message));
+  await publicPage.goto(base);
+  await publicPage.getByRole('heading',{name:'Maldives at a glance'}).waitFor();
+  assert.equal(await publicPage.getByRole('button',{name:'Kaani.live',exact:true}).getAttribute('aria-pressed'),'true');
+  await publicPage.frameLocator('iframe[title="Kaani.live storm coverage"]').getByText('Kaani coverage fixture').waitFor();
+  const chooser=publicPage.getByRole('combobox',{name:'Your island'});
+  assert.equal(await chooser.locator('option').count(),201);
+  assert.equal(await chooser.locator('optgroup').first().getAttribute('label'),'Featured islands');
+  assert.equal(await chooser.locator('optgroup').first().locator('option').count(),18);
+  assert.equal(await publicPage.getByText('Connect Survey123 and ArcGIS',{exact:true}).count(),0);
+  assert.equal(await publicPage.locator('a[href*="integration-guide"]').count(),0);
+  await publicPage.getByText('29°', {exact:false}).first().waitFor();
+  const dhigurahRequest=publicPage.waitForRequest(request=>request.url().startsWith('https://api.open-meteo.com/')&&Math.abs(Number(new URL(request.url()).searchParams.get('latitude'))-3.5279)<.002);
+  await chooser.selectOption({label:'Dhigurah · Alifu Dhaalu'});
+  await dhigurahRequest;
+  await publicPage.locator('.weather-glass').getByText('Dhigurah, Alifu Dhaalu',{exact:true}).waitFor();
+  await publicPage.getByRole('button',{name:'Satellite',exact:true}).click();
+  await publicPage.getByRole('img',{name:/Meteosat/}).waitFor();
+  const originalFrame=new URL(await publicPage.getByRole('img',{name:/Meteosat/}).getAttribute('src'));
+  await publicPage.getByRole('button',{name:'15 min earlier'}).click();
+  await publicPage.getByText(/Earlier frame/).waitFor();
+  const olderFrame=new URL(await publicPage.getByRole('img',{name:/Meteosat/}).getAttribute('src'));
+  assert.equal(Date.parse(originalFrame.searchParams.get('time'))-Date.parse(olderFrame.searchParams.get('time')),900000);
+  await publicPage.getByRole('combobox',{name:'Your island'}).selectOption('mv-maafushi');
+  await publicPage.getByRole('button',{name:'Island view'}).click();
+  await publicPage.waitForFunction(()=>document.querySelector('img[alt^="Meteosat"]').src.includes('68.491'));
+  assert.equal(await publicPage.getByRole('link',{name:'Call 911'}).getAttribute('href'),'tel:911');
+  assert.equal(await publicPage.locator('body').evaluate(el=>el.scrollWidth>innerWidth),false);
+  await mkdir('playwright-report',{recursive:true});
+  await publicPage.screenshot({path:'playwright-report/home-desktop.png',animations:'disabled'});
+  await publicPage.getByRole('button',{name:'Share',exact:true}).click();
+  await publicPage.getByRole('button',{name:'Copy link'}).click();
+  await publicPage.getByText('Link copied',{exact:true}).waitFor();
+  assert.equal(await publicPage.evaluate(()=>navigator.clipboard.readText()),base+'/?view=satellite');
+  await publicPage.getByRole('link',{name:'WhatsApp',exact:true}).waitFor();
+  await publicPage.getByRole('button',{name:'Share',exact:true}).click();
+  await publicPage.getByRole('button',{name:'Kaani.live',exact:true}).click();
+  await publicPage.frameLocator('iframe[title="Kaani.live storm coverage"]').getByText('Kaani coverage fixture').waitFor();
+  await publicPage.getByRole('link',{name:'All contacts'}).click();
+  await publicPage.getByRole('searchbox',{name:'Find a contact'}).fill('ambulance');
+  assert.equal(await publicPage.getByRole('link',{name:'Call IGMH Ambulance on 102'}).getAttribute('href'),'tel:102');
+  assert.equal(await publicPage.getByRole('link',{name:'Call National Ambulance Service on 100'}).getAttribute('href'),'tel:100');
+  await publicPage.goto(base+'/integration-guide');
+  await publicPage.getByRole('heading',{name:'Page unavailable'}).waitFor();
+  await publicPage.goto(base+'/welcome');
+  await publicPage.getByRole('textbox',{name:'Search islands'}).fill('Maafushi');
+  await publicPage.getByRole('button',{name:/Maafushi Kaafu/}).click();
+  await publicPage.waitForURL('**/island/maafushi');
+  await publicPage.getByRole('heading',{name:'Maafushi',exact:true}).waitFor();
+  await publicPage.getByRole('heading',{name:'Marine forecast'}).waitFor();
+  await publicPage.reload();
+  await publicPage.getByRole('heading',{name:'Maafushi',exact:true}).waitFor();
+  await publicPage.goto(base+'/creator');
+  const download=once(publicPage,'download');
+  await publicPage.getByRole('button',{name:'Download PNG'}).click();
+  const [file]=await download;assert.match(file.suggestedFilename(),/maafushi-1080x1350\.png$/);
+  await publicPage.goto(base+'/map');
+  await publicPage.getByText('Live Map is currently unavailable').waitFor();
+
+  const studio=await context.newPage();
+  studio.on('pageerror',error=>errors.push(error.message));
+  await studio.goto(base+'/admin?section=guide');
+  assert.equal(await studio.getByRole('heading',{name:'Survey123 and ArcGIS setup'}).count(),0);
+  await studio.getByLabel('Email').fill(account.email);
+  await studio.getByLabel('Password',{exact:true}).fill('local-fixture-password');
+  await studio.getByRole('button',{name:'Sign in',exact:true}).click();
+  await studio.getByRole('heading',{name:'Survey123 and ArcGIS setup'}).waitFor();
+  await studio.getByRole('link',{name:'Open ArcGIS Integrations'}).click();
+  await studio.getByLabel('Survey123 public URL').waitFor();
+  await studio.getByRole('button',{name:'Visual Editor',exact:true}).first().click();
+  await studio.getByLabel('Welcome page headline').fill('A published island headline');
+  await studio.getByRole('button',{name:'Save draft',exact:true}).click();
+  await studio.getByText('Draft saved.',{exact:true}).waitFor();
+  await publicPage.goto(base+'/welcome');
+  await publicPage.getByRole('heading',{name:/Your Island/}).waitFor();
+  await studio.getByRole('button',{name:'Publish',exact:true}).click();
+  await studio.getByText(/Published. Public pages refresh/).waitFor();
+  await publicPage.reload();
+  await publicPage.getByRole('heading',{name:'A published island headline'}).waitFor();
+
+  await studio.getByRole('button',{name:'Branding',exact:true}).click();
+  await studio.getByLabel('Accent colour').fill('#64dcea');
+  await studio.getByRole('button',{name:'Publish',exact:true}).click();
+  await studio.getByText(/Published. Public pages refresh/).waitFor();
+  await publicPage.reload();
+  await publicPage.waitForFunction(()=>document.querySelector('.app').style.getPropertyValue('--accent')==='#64dcea');
+
+  await studio.getByRole('button',{name:'ArcGIS Integrations',exact:true}).first().click();
+  const item='0123456789abcdef0123456789abcdef';
+  await studio.getByLabel('Survey123 public URL').fill('https://survey123.arcgis.com/share/'+item);
+  await studio.getByLabel('Survey123 island field').fill('island_id');
+  await studio.getByLabel('Web Map embed URL').fill('https://www.arcgis.com/apps/mapviewer/index.html?webmap='+item);
+  await studio.getByLabel('Dashboard embed URL').fill('https://www.arcgis.com/apps/dashboards/'+item);
+  await studio.getByLabel('Experience Builder URL').fill('https://experience.arcgis.com/experience/'+item);
+  await studio.getByRole('button',{name:'Publish',exact:true}).click();
+  await studio.getByText(/Published. Public pages refresh/).waitFor();
+  await publicPage.goto(base+'/report');
+  await publicPage.locator('iframe[title="Report an Update"]').waitFor();
+  const embed=new URL(await publicPage.locator('iframe').getAttribute('src'));
+  assert.equal(embed.searchParams.get('field:island_id'),'mv-maafushi');
+  for(const [path,title] of [['map','Live Map'],['analytics','Community Analytics'],['explorer','Island Explorer']]){
+    await publicPage.goto(base+'/'+path);
+    await publicPage.locator('iframe[title="'+title+'"]').waitFor();
+  }
+  await studio.getByRole('button',{name:'Announcements',exact:true}).first().click();
+  await studio.getByRole('button',{name:'New',exact:true}).click();
+  await studio.getByLabel('URL slug').fill('test-notice');
+  await studio.getByLabel('Announcement title').fill('A published studio notice');
+  await studio.getByLabel('Announcement text').fill('Verified by the browser test fixture.');
+  await studio.getByRole('button',{name:'Publish',exact:true}).click();
+  await studio.getByText(/Published. Public pages refresh/).waitFor();
+  await publicPage.goto(base);
+  await publicPage.getByRole('heading',{name:'A published studio notice'}).waitFor();
+  await studio.getByRole('button',{name:'Visual Editor',exact:true}).first().click();
+  const visible=studio.getByRole('checkbox',{name:'Visible',exact:true}).first();
+  await visible.uncheck();
+  await studio.getByRole('button',{name:'Publish',exact:true}).click();
+  await studio.getByText(/Published. Public pages refresh/).waitFor();
+  await publicPage.reload();
+  await publicPage.getByRole('heading',{name:'Maldives at a glance'}).waitFor();
+  await publicPage.goto(base+'/welcome');
+  await publicPage.getByRole('heading',{name:'A published island headline'}).waitFor();
+  assert.equal(await publicPage.getByRole('heading',{name:'Island services',exact:true}).count(),0);
+  await studio.getByRole('button',{name:'Sign out'}).click();
+  await studio.getByRole('button',{name:'Sign in',exact:true}).waitFor();
+  const prior=rows.get('integrations:main');
+  rows.set('integrations:main',{...prior,published:{...prior.published,cycloneSource:'arcgis',cycloneUrl:'https://services.arcgis.com/fixture/arcgis/rest/services/cyclones/FeatureServer/0',useWarningLayer:true,warningsUrl:'https://services.arcgis.com/fixture/arcgis/rest/services/warnings/FeatureServer/0'}});
+  await publicPage.goto(base+'/cyclone');
+  await publicPage.getByRole('heading',{name:'Fixture cyclone'}).waitFor();
+  await publicPage.getByRole('button',{name:'Open geographic map'}).click();
+  await publicPage.locator('.leaflet-control-zoom-in').waitFor();
+  await publicPage.goto(base);
+  await publicPage.getByRole('heading',{name:'Fixture official notice'}).waitFor();
+  assert.deepEqual(errors,[]);
+  console.log('Dashboard controls, satellite time and extent, embedded Kaani coverage, emergency calling links, setup guide, desktop navigation and Studio publication checks passed.');
+
+  rows.clear();
+  const mobile=await browser.newContext({viewport:{width:390,height:844},isMobile:true,deviceScaleFactor:2,hasTouch:true,serviceWorkers:'block'});
+  await routes(mobile,true);
+  const mobilePage=await mobile.newPage();
+  await mobilePage.goto(base);
+  await mobilePage.getByText('Forecast unavailable',{exact:true}).waitFor();
+  await mobilePage.getByRole('button',{name:'Retry',exact:true}).click();
+  await mobilePage.getByText('Forecast unavailable',{exact:true}).waitFor();
+  assert.equal(await mobilePage.locator('body').evaluate(el=>el.scrollWidth>innerWidth),false);
+  assert.equal(await mobilePage.locator('.top-inner').evaluate(el=>el.querySelector('.brand').getBoundingClientRect().right<el.querySelector('.top-controls').getBoundingClientRect().left),true);
+  await mobilePage.screenshot({path:'playwright-report/home-mobile.png',animations:'disabled'});
+  await mobilePage.getByLabel('Language',{exact:true}).selectOption('dv');
+  assert.equal(await mobilePage.locator('html').getAttribute('dir'),'rtl');
+  await mobilePage.getByLabel('Language',{exact:true}).selectOption('en');
+  await mobilePage.getByRole('navigation',{name:'Mobile navigation'}).getByRole('link',{name:'My Island'}).click();
+  await mobilePage.getByRole('heading',{name:'Choose your island'}).waitFor();
+  console.log('Mobile layout, navigation, Dhivehi direction and forecast failure/retry passed.');
+} finally {
+  if(browser)await browser.close();
+  await server.close();
+}

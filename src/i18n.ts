@@ -1,0 +1,10 @@
+import i18n from 'i18next';
+import {initReactI18next} from 'react-i18next';
+import {readLocal,writeLocal} from './lib/domain';
+import en from './locales/en.json';
+import ta from './locales/ta.json';
+import dv from './locales/dv.json';
+export const dictionaries={en,ta,dv};
+void i18n.use(initReactI18next).init({lng:readLocal('lang','en'),fallbackLng:'en',supportedLngs:['en','ta','dv'],interpolation:{escapeValue:false},react:{bindI18nStore:'added'},resources:{en:{translation:en},ta:{translation:ta},dv:{translation:dv}}});
+i18n.on('languageChanged',lang=>writeLocal('lang',lang));
+export default i18n;
